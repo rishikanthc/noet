@@ -1751,12 +1751,33 @@ func (a *App) routes() {
 	}))
 
 	// Settings endpoints
+	isInternalSettingKey := func(k string) bool {
+		return strings.EqualFold(strings.TrimSpace(k), "jwt_secret")
+	}
+	isSensitiveSettingKey := func(k string) bool {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if isInternalSettingKey(lk) {
+			return true
+		}
+		for _, sub := range []string{"secret", "api_key", "apikey", "password", "token"} {
+			if strings.Contains(lk, sub) {
+				return true
+			}
+		}
+		return false
+	}
+
 	mux.HandleFunc("/api/settings", a.corsMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			authed := a.isAuthenticated(r)
 			// Get all settings or specific setting by key query param
 			key := r.URL.Query().Get("key")
 			if key != "" {
+				if isInternalSettingKey(key) || (!authed && isSensitiveSettingKey(key)) {
+					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
 				// Get specific setting
 				var value string
 				err := a.DB.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&value)
@@ -1777,7 +1798,7 @@ func (a *App) routes() {
 				return
 			}
 
-			// Get all settings
+			// Get all settings (never expose internal signing secrets; redact sensitive keys for anonymous callers)
 			rows, err := a.DB.Query(`SELECT key, value FROM settings`)
 			if err != nil {
 				http.Error(w, "db error", http.StatusInternalServerError)
@@ -1790,6 +1811,9 @@ func (a *App) routes() {
 				if err := rows.Scan(&k, &v); err != nil {
 					http.Error(w, "db error", http.StatusInternalServerError)
 					return
+				}
+				if isInternalSettingKey(k) || (!authed && isSensitiveSettingKey(k)) {
+					continue
 				}
 				settings[k] = v
 			}
@@ -1811,6 +1835,10 @@ func (a *App) routes() {
 				}
 				if payload.Key == "" {
 					http.Error(w, "key is required", http.StatusBadRequest)
+					return
+				}
+				if isInternalSettingKey(payload.Key) {
+					http.Error(w, "forbidden", http.StatusForbidden)
 					return
 				}
 				now := time.Now()
